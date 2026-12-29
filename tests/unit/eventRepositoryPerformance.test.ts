@@ -1,5 +1,7 @@
+import type { SQL } from 'drizzle-orm'
+
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test'
-import { PgDialect } from 'drizzle-orm/pg-core'
+import { PgDialect, QueryBuilder } from 'drizzle-orm/pg-core'
 import { createHash } from 'node:crypto'
 
 import { event_live_chart_configs, markets } from '@/lib/db/schema/events/tables'
@@ -135,6 +137,19 @@ describe('event repository first-load queries', () => {
     expect(mocks.select.mock.calls[0]?.[0]).toHaveProperty('tag_slugs')
   })
 
+  it.each([
+    ['["up-or-down","crypto","bitcoin","15m"]', ['up-or-down', 'crypto', 'bitcoin', '15m']],
+    ['[]', []],
+  ])('decodes the route tag JSON text without an extra query (%s)', async (tagSlugs, expected) => {
+    mocks.select.mockReturnValueOnce(
+      queryResult(Promise.resolve([{ id: 'btc', slug: 'bitcoin-round', title: 'Bitcoin', tag_slugs: tagSlugs }])),
+    )
+    const result = await EventRepository.getEventRouteBySlug('bitcoin-round', 'alias')
+    expect(result.error).toBeNull()
+    expect(result.data?.tags).toEqual((expected as string[]).map((slug) => ({ slug })))
+    expect(mocks.select).toHaveBeenCalledTimes(1)
+  })
+
   it('tags matching grouped sports market owners and retries absent market validation', async () => {
     const slug = 'match-event'
     const event = { slug, market_event_slug: 'match-auxiliary', status: 'resolved' }
@@ -169,7 +184,7 @@ describe('event repository first-load queries', () => {
     expect(roundTrips).toBe(2)
   })
 
-  it('uses a short alias cache lifetime on transient errors, then a long lifetime on recovery', async () => {
+  it('does not assign an alias cache lifetime on transient errors, then caches recovery', async () => {
     const slug = 'btc-updown-15m-1793623500'
     mocks.select
       .mockImplementationOnce(() => {
@@ -183,8 +198,8 @@ describe('event repository first-load queries', () => {
         ),
       )
 
-    expect((await EventRepository.getEventRouteBySlug(slug, 'alias')).data).toBeNull()
-    expect(mocks.cacheLife).toHaveBeenLastCalledWith({ stale: 30, revalidate: 15, expire: 30 })
+    expect((await EventRepository.getEventRouteBySlug(slug, 'alias')).error).toBeTruthy()
+    expect(mocks.cacheLife).not.toHaveBeenCalled()
     expect((await EventRepository.getEventRouteBySlug(slug, 'alias')).data?.status).toBe('resolved')
     expect(mocks.cacheLife).toHaveBeenLastCalledWith('max')
   })
@@ -467,6 +482,47 @@ describe('event repository first-load queries', () => {
     } finally {
       warn.mockRestore()
     }
+  })
+
+  it.each(['soon', 'liveAndSoon'] as const)('binds ISO timestamps in the %s sports feed SQL', async (mode) => {
+    const conditions: SQL[] = []
+    const order: SQL[] = []
+    const feedQuery = {
+      from() {
+        return this
+      },
+      innerJoin() {
+        return this
+      },
+      where(condition: SQL) {
+        conditions.push(condition)
+        return this
+      },
+      orderBy(...clauses: SQL[]) {
+        order.push(...clauses)
+        return this
+      },
+      limit() {
+        return Promise.resolve([])
+      },
+    }
+    mocks.select.mockImplementation((columns?: Record<string, unknown>) =>
+      columns?.id ? feedQuery : new QueryBuilder().select(),
+    )
+
+    expect(await EventRepository.listSportsFeedEvents({ mode, sportsVertical: 'esports' })).toEqual({
+      data: [],
+      error: null,
+    })
+    const queries = [...conditions, ...order].map((clause) => new PgDialect().sqlToQuery(clause))
+    const timestampParams = queries
+      .flatMap((query) => query.params)
+      .filter((value) => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value))
+    expect(timestampParams).toHaveLength(mode === 'soon' ? 1 : 5)
+    expect(new Set(timestampParams).size).toBe(1)
+    expect(queries.flatMap((query) => query.params).some((value) => value instanceof Date)).toBe(false)
+    expect(queries.map((query) => query.sql).join(' ')).toContain('::timestamptz')
+    expect(mocks.select.mock.calls.filter(([columns]) => columns?.id)).toHaveLength(1)
   })
 
   it('preserves candidate cards when optional live-chart config fails', async () => {
